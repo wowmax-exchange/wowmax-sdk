@@ -1,0 +1,109 @@
+{
+  "env": {
+    "timestamp": "2026-06-15T08:13:07.611Z",
+    "baseUrl": "https://api-gateway.wowmax.exchange",
+    "sdkVersion": "0.1.0",
+    "node": "v20.20.2",
+    "platform": "linux",
+    "arch": "x64"
+  },
+  "config": {
+    "iterations": 200,
+    "warmup": 10,
+    "concurrency": 1,
+    "delayMs": 200
+  },
+  "cases": [
+    {
+      "label": "XLM->USDC 100",
+      "chainId": 100000148,
+      "params": {
+        "from": "native",
+        "to": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+        "amount": "100"
+      },
+      "requested": 200,
+      "ok": 200,
+      "fail": 0,
+      "errorRatePct": 0,
+      "errors": {},
+      "latencyMs": {
+        "n": 200,
+        "min": 423.67,
+        "p50": 464.26,
+        "p90": 497.88,
+        "p95": 519.06,
+        "p99": 1644.12,
+        "max": 1865.4,
+        "mean": 498.07,
+        "stddev": 191.7
+      }
+    },
+    {
+      "label": "XLM->AQUA 100",
+      "chainId": 100000148,
+      "params": {
+        "from": "native",
+        "to": "aqua:GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFJYQMXPKWRRM5PAV7Y4M67AQUA",
+        "amount": "100"
+      },
+      "requested": 200,
+      "ok": 200,
+      "fail": 0,
+      "errorRatePct": 0,
+      "errors": {},
+      "latencyMs": {
+        "n": 200,
+        "min": 591.08,
+        "p50": 666.47,
+        "p90": 746.12,
+        "p95": 839.55,
+        "p99": 1903.62,
+        "max": 1987.81,
+        "mean": 718.85,
+        "stddev": 230.89
+      }
+    },
+    {
+      "label": "USDC->XLM 10",
+      "chainId": 100000148,
+      "params": {
+        "from": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+        "to": "native",
+        "amount": "10"
+      },
+      "requested": 200,
+      "ok": 200,
+      "fail": 0,
+      "errorRatePct": 0,
+      "errors": {},
+      "latencyMs": {
+        "n": 200,
+        "min": 400.71,
+        "p50": 432.05,
+        "p90": 488.08,
+        "p95": 554.58,
+        "p99": 1701.99,
+        "max": 1935.42,
+        "mean": 473.36,
+        "stddev": 200.44
+      }
+    }
+  ],
+  "overall": {
+    "ok": 600,
+    "fail": 0,
+    "errorRatePct": 0,
+    "latencyMs": {
+      "n": 600,
+      "min": 400.71,
+      "p50": 470.82,
+      "p90": 701.33,
+      "p95": 746.12,
+      "p99": 1772.58,
+      "max": 1987.81,
+      "mean": 563.43,
+      "stddev": 235.78
+    }
+  }
+}
