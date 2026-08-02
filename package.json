@@ -1,6 +1,6 @@
 {
   "name": "@wowmax/sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript client for the WOWMAX Open Aggregation API — non-custodial DEX & bridge routing across 20+ chains, including Stellar.",
   "keywords": [
     "wowmax",
@@ -11,7 +11,11 @@
     "defi",
     "swap",
     "routing",
-    "non-custodial"
+    "non-custodial",
+    "bridge",
+    "cross-chain",
+    "near-intents",
+    "axelar"
   ],
   "license": "MIT",
   "homepage": "https://wowmax.exchange",
@@ -48,8 +52,8 @@
     "prepublishOnly": "npm run build"
   },
   "devDependencies": {
-    "tsup": "^8.0.0",
-    "typescript": "^5.4.0"
+    "tsup": "^8.5.1",
+    "typescript": "5.4"
   },
   "publishConfig": {
     "access": "public"

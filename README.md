@@ -5,6 +5,9 @@ bridge routing across 20+ chains, including **Stellar** (synthetic chain id
 `100000148`).
 
 - **Typed** quote / swap / token / price endpoints
+- **Cross-chain bridge aggregation** (0.2.0) — ranked quotes across Near
+  Intents, Allbridge, Axelar and Squid plus composite (bridge + WOWMAX Stellar
+  leg) routes, with execution payloads and transfer status
 - **Non-custodial** — `buildSwap` returns an **unsigned** transaction (EVM
   calldata or a Stellar XDR). The SDK never holds keys, signs, or submits.
 - **Zero dependencies** — uses the global `fetch` (Node.js ≥ 18 or any modern
@@ -107,6 +110,50 @@ broadcast.**
 
 ---
 
+## Cross-chain bridge API (0.2.0)
+
+The same client covers the gateway's bridge aggregation surface under
+`/crosschain/v0/bridge/*`. One call quotes **every wired bridge in parallel**
+(Near Intents, Allbridge, Axelar, Squid) and folds in **composite routes**
+(a bridge leg + a WOWMAX DEX leg on Stellar), merged on one net-USD axis:
+
+```ts
+const q = await wowmax.bridgeQuote({
+  fromChain: 'stellar',
+  fromToken: 'XLM',
+  toChain: 'bsc',
+  toToken: 'USDT',
+  amount: '100',            // human-readable source amount
+  sender: 'G...stellar-sender',
+  recipient: '0x...evm-recipient',
+});
+
+console.log('winner:', q.winner?.bridge, q.winner?.amountOut, 'netUsd:', q.winner?.netUsd);
+for (const row of q.merged) {
+  console.log(row.rank, row.kind, row.bridge, row.amountOut, row.etaSeconds, 's');
+}
+// Bridges that refused also tell you why:
+for (const n of q.direct.noQuotes) console.log('no quote:', n.bridge, '-', n.reason);
+```
+
+Then execute (the payload comes back **unsigned** — deposit instructions, raw
+EVM txs, or a Stellar XDR; you sign and broadcast) and poll the status:
+
+```ts
+const st = await wowmax.bridgeStatus({ bridge: 'near-intents', id: depositAddressOrTxHash });
+console.log(st.state); // 'pending' | 'success' | 'failed' | 'refunded'
+```
+
+Discovery helpers: `bridgeChains()` (which chain keys each bridge wires),
+`bridgeTokens(chain)` (token lists per bridge), and
+`bridgeRoutes(fromChain, toChain)` (available routes, no live amounts).
+
+**Timeouts:** the quote fan-out waits for the slowest provider, so
+`bridgeQuote` / `bridgeQuoteCompat` / `bridgeExecute` default to a 60 s
+timeout of their own (override with `{ timeoutMs }`).
+
+---
+
 ## API
 
 ```ts
@@ -126,6 +173,13 @@ new WowmaxClient(options?: {
 | `getQuote(chainId, params)` | best-output quote (`amountOut` in base units) |
 | `buildSwap(chainId, params)` | **unsigned** transaction (EVM calldata or Stellar XDR) |
 | `getPrices(chainId)` | token USD prices |
+| `bridgeChains()` | chain keys each bridge is wired for |
+| `bridgeTokens(chain)` | token lists per bridge on one chain |
+| `bridgeRoutes(fromChain, toChain)` | available routes for a chain pair |
+| `bridgeQuote(req, opts?)` | ranked multi-bridge + composite quotes |
+| `bridgeQuoteCompat(req, opts?)` | 1Click-compatible winner shape |
+| `bridgeExecute(body, opts?)` | **unsigned** transfer payload / deposit instructions |
+| `bridgeStatus(params)` | transfer status by tracking id |
 | `fromBaseUnits(value, decimals)` | base-unit string → human-readable decimal string |
 
 `params`: `{ from, to, amount, account?, network?, slippage? }`. `account` is
@@ -136,6 +190,7 @@ required for `buildSwap`. Non-2xx responses throw `WowmaxApiError` carrying
 
 - `STELLAR_CHAIN_ID` = `100000148`
 - `DEFAULT_BASE_URL` = `https://api-gateway.wowmax.exchange`
+- `BRIDGE_API_PREFIX` = `/crosschain/v0`
 
 ---
 

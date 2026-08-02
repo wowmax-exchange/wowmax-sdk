@@ -1,6 +1,7 @@
 // src/index.ts
 var STELLAR_CHAIN_ID = 100000148;
 var DEFAULT_BASE_URL = "https://api-gateway.wowmax.exchange";
+var BRIDGE_API_PREFIX = "/crosschain/v0";
 var WowmaxApiError = class extends Error {
   constructor(status, url, body) {
     const detail = typeof body === "string" ? body : body == null ? "" : JSON.stringify(body);
@@ -64,6 +65,70 @@ var WowmaxClient = class {
   getPrices(chainId) {
     return this.get(`/chains/${chainId}/prices`);
   }
+  /* ----------------------- Cross-chain bridge API ----------------------- */
+  /** Bridge aggregator: operator chain keys each bridge is wired for. */
+  bridgeChains() {
+    return this.get(`${BRIDGE_API_PREFIX}/bridge/chains`);
+  }
+  /** Bridge aggregator: token lists per bridge on one chain. */
+  bridgeTokens(chain) {
+    return this.get(`${BRIDGE_API_PREFIX}/bridge/tokens`, { chain });
+  }
+  /** Bridge aggregator: available routes for a chain pair (no live amounts). */
+  bridgeRoutes(fromChain, toChain) {
+    return this.get(`${BRIDGE_API_PREFIX}/bridge/routes`, {
+      fromChain,
+      toChain
+    });
+  }
+  /**
+   * Ranked cross-chain quotes: every wired bridge quoted in parallel plus
+   * composite (bridge + WOWMAX Stellar leg) routes, merged on one net-USD
+   * axis. Quote-only — nothing is executed.
+   *
+   * The fan-out waits for the slowest provider, so this call uses its own
+   * 60 s default timeout (override via `opts.timeoutMs`).
+   */
+  bridgeQuote(req, opts) {
+    return this.post(
+      `${BRIDGE_API_PREFIX}/bridge/quote`,
+      req,
+      opts?.timeoutMs ?? 6e4
+    );
+  }
+  /**
+   * 1Click-compatible quote: the same ranking, returned in the QuoteResponse
+   * shape the swap UI consumes. See {@link BridgeQuoteCompatOptions}.
+   */
+  bridgeQuoteCompat(req, options) {
+    const { timeoutMs, ...rest } = options ?? {};
+    return this.post(
+      `${BRIDGE_API_PREFIX}/bridge/quote-compat`,
+      { ...req, ...rest },
+      timeoutMs ?? 6e4
+    );
+  }
+  /**
+   * Start a transfer: returns the UNSIGNED execution payload (raw txs, XDR, or
+   * deposit instructions) for the chosen route. Non-custodial — the caller
+   * signs with their own wallet and broadcasts.
+   */
+  bridgeExecute(body, opts) {
+    return this.post(
+      `${BRIDGE_API_PREFIX}/bridge/execute`,
+      body,
+      opts?.timeoutMs ?? 6e4
+    );
+  }
+  /** Transfer status by tracking id (deposit address / source tx hash / GMP id). */
+  bridgeStatus(params) {
+    return this.get(`${BRIDGE_API_PREFIX}/bridge/status`, {
+      bridge: params.bridge,
+      id: params.id,
+      srcTxHash: params.srcTxHash,
+      chainSymbolForStatus: params.chainSymbolForStatus
+    });
+  }
   async get(path, query) {
     const url = new URL(this.baseUrl + path);
     if (query) {
@@ -96,6 +161,40 @@ var WowmaxClient = class {
     if (!res.ok) throw new WowmaxApiError(res.status, href, body);
     return body;
   }
+  async post(path, payload, timeoutMs) {
+    const href = this.baseUrl + path;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs ?? this.timeoutMs);
+    const headers = {
+      accept: "application/json",
+      "content-type": "application/json"
+    };
+    if (this.apiKey) headers["X-API-KEY"] = this.apiKey;
+    let res;
+    try {
+      res = await this.fetchImpl(href, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload ?? {}),
+        signal: controller.signal
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      const reason = e instanceof Error ? e.message : String(e);
+      throw new WowmaxApiError(0, href, `network error: ${reason}`);
+    }
+    clearTimeout(timer);
+    const text = await res.text();
+    let parsed = text;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+      }
+    }
+    if (!res.ok) throw new WowmaxApiError(res.status, href, parsed);
+    return parsed;
+  }
 };
 function fromBaseUnits(value, decimals) {
   const v = typeof value === "bigint" ? value : BigInt(value);
@@ -111,6 +210,7 @@ function createClient(options) {
 }
 var index_default = WowmaxClient;
 export {
+  BRIDGE_API_PREFIX,
   DEFAULT_BASE_URL,
   STELLAR_CHAIN_ID,
   WowmaxApiError,

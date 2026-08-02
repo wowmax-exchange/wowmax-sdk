@@ -6,6 +6,11 @@
  * swap, token and price endpoints for every WOWMAX-supported network,
  * including Stellar (synthetic chain id 100000148).
  *
+ * Since 0.2.0 the client also covers the cross-chain bridge aggregation API
+ * (`/crosschain/v0/bridge/*`): ranked multi-bridge quotes (Near Intents,
+ * Allbridge, Axelar, Squid) with composite (bridge + WOWMAX Stellar leg)
+ * routes, availability discovery, transfer execution payloads and status.
+ *
  * Non-custodial by construction: `buildSwap` returns an UNSIGNED transaction
  * (EVM calldata, or a Stellar XDR). The SDK never holds keys, never signs and
  * never submits. The caller signs with their own wallet and broadcasts.
@@ -137,6 +142,112 @@ export interface Token {
   [k: string]: unknown;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Cross-chain bridge aggregation (/crosschain/v0/bridge/*)                    */
+/* ------------------------------------------------------------------------- */
+
+/** Path prefix of the gateway's cross-chain bridge aggregation API. */
+export const BRIDGE_API_PREFIX = '/crosschain/v0';
+
+/** Operator chain key used by the bridge API (e.g. `stellar`, `bsc`). */
+export type BridgeChainKey = string;
+
+export interface BridgeQuoteRequest {
+  fromChain: BridgeChainKey;
+  fromToken: string;
+  toChain: BridgeChainKey;
+  toToken: string;
+  /** Human-readable decimal amount of the source token (e.g. `'100'`). */
+  amount: string;
+  /** Sender address on the source chain (`G...` for Stellar, `0x...` for EVM). */
+  sender: string;
+  /** Recipient address on the destination chain. */
+  recipient: string;
+  /** Slippage tolerance in basis points (e.g. `50` = 0.5%). Server default when omitted. */
+  slippageBps?: number;
+}
+
+export interface BridgeQuoteCompatOptions {
+  /** Near-only instant first pass (skips composites). */
+  fast?: boolean;
+  /**
+   * When explicitly `false`, the winner's execution payload is bound into the
+   * response (still UNSIGNED / non-custodial). Omitted or `true` = dry quote.
+   */
+  dry?: boolean;
+  /** Prefer one bridge when ranking ties. */
+  preferBridge?: string;
+  /** Restrict the pass to one direct bridge (re-quote the route being signed). */
+  onlyBridge?: string;
+}
+
+/** One row of the merged ranking: a direct bridge or a composite route. */
+export interface BridgeRankedRow {
+  kind: 'direct' | 'composite';
+  bridge: string;
+  /** Output amount of the destination token, human-readable decimal string. */
+  amountOut: string;
+  amountOutUsd: number | null;
+  /** Net USD after gas — the ranking axis. `null` = unpriced row. */
+  netUsd: number | null;
+  etaSeconds: number | null;
+  note?: string | null;
+  rank?: number | null;
+  /** Composite only: description of the WOWMAX Stellar leg. */
+  via?: unknown;
+  /** Route liquidity depth in USD when the bridge exposes it. */
+  maxAmountInUsd?: number | null;
+  /** Forward-compatible passthrough for fields not yet typed. */
+  [k: string]: unknown;
+}
+
+export interface BridgeNoQuote {
+  bridge: string;
+  ok: false;
+  /** Why no route/quote (no liquidity, unsupported pair, provider error text). */
+  reason: string;
+  [k: string]: unknown;
+}
+
+export interface BridgeQuoteResponse {
+  request: BridgeQuoteRequest;
+  /** Direct + composite rows merged on one net-USD axis, best first. */
+  merged: BridgeRankedRow[];
+  winner: BridgeRankedRow | null;
+  direct: {
+    ranked: unknown[];
+    noQuotes: BridgeNoQuote[];
+    winner: unknown;
+    [k: string]: unknown;
+  };
+  composites: unknown[];
+  [k: string]: unknown;
+}
+
+export type BridgeTransferState = 'pending' | 'success' | 'failed' | 'refunded';
+
+export interface BridgeStatusParams {
+  /** Bridge id (`near-intents`, `allbridge`, `axelar`, `squid`). Server defaults to `near-intents`. */
+  bridge?: string;
+  /** Tracking id: deposit address, source tx hash, or GMP id — as returned by execute. */
+  id: string;
+  srcTxHash?: string;
+  /** Chain symbol some status APIs require (e.g. Allbridge). */
+  chainSymbolForStatus?: string;
+}
+
+export interface BridgeTransferStatus {
+  bridge: string;
+  id: string;
+  state: BridgeTransferState;
+  detail?: string;
+  destTxHash?: string;
+  refundTxHash?: string;
+  elapsedSeconds?: number | null;
+  raw?: unknown;
+  [k: string]: unknown;
+}
+
 /** Error thrown for any non-2xx gateway response. Carries status + body. */
 export class WowmaxApiError extends Error {
   readonly status: number;
@@ -218,6 +329,90 @@ export class WowmaxClient {
     return this.get<Record<string, unknown>>(`/chains/${chainId}/prices`);
   }
 
+  /* ----------------------- Cross-chain bridge API ----------------------- */
+
+  /** Bridge aggregator: operator chain keys each bridge is wired for. */
+  bridgeChains(): Promise<Record<string, unknown>> {
+    return this.get<Record<string, unknown>>(`${BRIDGE_API_PREFIX}/bridge/chains`);
+  }
+
+  /** Bridge aggregator: token lists per bridge on one chain. */
+  bridgeTokens(chain: BridgeChainKey): Promise<Record<string, unknown>> {
+    return this.get<Record<string, unknown>>(`${BRIDGE_API_PREFIX}/bridge/tokens`, { chain });
+  }
+
+  /** Bridge aggregator: available routes for a chain pair (no live amounts). */
+  bridgeRoutes(
+    fromChain: BridgeChainKey,
+    toChain: BridgeChainKey
+  ): Promise<Record<string, unknown>> {
+    return this.get<Record<string, unknown>>(`${BRIDGE_API_PREFIX}/bridge/routes`, {
+      fromChain,
+      toChain,
+    });
+  }
+
+  /**
+   * Ranked cross-chain quotes: every wired bridge quoted in parallel plus
+   * composite (bridge + WOWMAX Stellar leg) routes, merged on one net-USD
+   * axis. Quote-only — nothing is executed.
+   *
+   * The fan-out waits for the slowest provider, so this call uses its own
+   * 60 s default timeout (override via `opts.timeoutMs`).
+   */
+  bridgeQuote(
+    req: BridgeQuoteRequest,
+    opts?: { timeoutMs?: number }
+  ): Promise<BridgeQuoteResponse> {
+    return this.post<BridgeQuoteResponse>(
+      `${BRIDGE_API_PREFIX}/bridge/quote`,
+      req,
+      opts?.timeoutMs ?? 60000
+    );
+  }
+
+  /**
+   * 1Click-compatible quote: the same ranking, returned in the QuoteResponse
+   * shape the swap UI consumes. See {@link BridgeQuoteCompatOptions}.
+   */
+  bridgeQuoteCompat(
+    req: BridgeQuoteRequest,
+    options?: BridgeQuoteCompatOptions & { timeoutMs?: number }
+  ): Promise<Record<string, unknown>> {
+    const { timeoutMs, ...rest } = options ?? {};
+    return this.post<Record<string, unknown>>(
+      `${BRIDGE_API_PREFIX}/bridge/quote-compat`,
+      { ...req, ...rest },
+      timeoutMs ?? 60000
+    );
+  }
+
+  /**
+   * Start a transfer: returns the UNSIGNED execution payload (raw txs, XDR, or
+   * deposit instructions) for the chosen route. Non-custodial — the caller
+   * signs with their own wallet and broadcasts.
+   */
+  bridgeExecute(
+    body: Record<string, unknown>,
+    opts?: { timeoutMs?: number }
+  ): Promise<Record<string, unknown>> {
+    return this.post<Record<string, unknown>>(
+      `${BRIDGE_API_PREFIX}/bridge/execute`,
+      body,
+      opts?.timeoutMs ?? 60000
+    );
+  }
+
+  /** Transfer status by tracking id (deposit address / source tx hash / GMP id). */
+  bridgeStatus(params: BridgeStatusParams): Promise<BridgeTransferStatus> {
+    return this.get<BridgeTransferStatus>(`${BRIDGE_API_PREFIX}/bridge/status`, {
+      bridge: params.bridge,
+      id: params.id,
+      srcTxHash: params.srcTxHash,
+      chainSymbolForStatus: params.chainSymbolForStatus,
+    });
+  }
+
   private async get<T>(
     path: string,
     query?: Record<string, string | number | undefined>
@@ -256,6 +451,45 @@ export class WowmaxClient {
     }
     if (!res.ok) throw new WowmaxApiError(res.status, href, body);
     return body as T;
+  }
+
+  private async post<T>(path: string, payload: unknown, timeoutMs?: number): Promise<T> {
+    const href = this.baseUrl + path;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs ?? this.timeoutMs);
+    const headers: Record<string, string> = {
+      accept: 'application/json',
+      'content-type': 'application/json',
+    };
+    if (this.apiKey) headers['X-API-KEY'] = this.apiKey;
+
+    let res: Response;
+    try {
+      res = await this.fetchImpl(href, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload ?? {}),
+        signal: controller.signal,
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      const reason = e instanceof Error ? e.message : String(e);
+      throw new WowmaxApiError(0, href, `network error: ${reason}`);
+    }
+    clearTimeout(timer);
+
+    const text = await res.text();
+    let parsed: unknown = text;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        // leave as raw text
+      }
+    }
+    if (!res.ok) throw new WowmaxApiError(res.status, href, parsed);
+    return parsed as T;
   }
 }
 

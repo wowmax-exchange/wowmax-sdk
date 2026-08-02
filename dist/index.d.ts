@@ -6,6 +6,11 @@
  * swap, token and price endpoints for every WOWMAX-supported network,
  * including Stellar (synthetic chain id 100000148).
  *
+ * Since 0.2.0 the client also covers the cross-chain bridge aggregation API
+ * (`/crosschain/v0/bridge/*`): ranked multi-bridge quotes (Near Intents,
+ * Allbridge, Axelar, Squid) with composite (bridge + WOWMAX Stellar leg)
+ * routes, availability discovery, transfer execution payloads and status.
+ *
  * Non-custodial by construction: `buildSwap` returns an UNSIGNED transaction
  * (EVM calldata, or a Stellar XDR). The SDK never holds keys, never signs and
  * never submits. The caller signs with their own wallet and broadcasts.
@@ -125,6 +130,98 @@ interface Token {
     name?: string;
     [k: string]: unknown;
 }
+/** Path prefix of the gateway's cross-chain bridge aggregation API. */
+declare const BRIDGE_API_PREFIX = "/crosschain/v0";
+/** Operator chain key used by the bridge API (e.g. `stellar`, `bsc`). */
+type BridgeChainKey = string;
+interface BridgeQuoteRequest {
+    fromChain: BridgeChainKey;
+    fromToken: string;
+    toChain: BridgeChainKey;
+    toToken: string;
+    /** Human-readable decimal amount of the source token (e.g. `'100'`). */
+    amount: string;
+    /** Sender address on the source chain (`G...` for Stellar, `0x...` for EVM). */
+    sender: string;
+    /** Recipient address on the destination chain. */
+    recipient: string;
+    /** Slippage tolerance in basis points (e.g. `50` = 0.5%). Server default when omitted. */
+    slippageBps?: number;
+}
+interface BridgeQuoteCompatOptions {
+    /** Near-only instant first pass (skips composites). */
+    fast?: boolean;
+    /**
+     * When explicitly `false`, the winner's execution payload is bound into the
+     * response (still UNSIGNED / non-custodial). Omitted or `true` = dry quote.
+     */
+    dry?: boolean;
+    /** Prefer one bridge when ranking ties. */
+    preferBridge?: string;
+    /** Restrict the pass to one direct bridge (re-quote the route being signed). */
+    onlyBridge?: string;
+}
+/** One row of the merged ranking: a direct bridge or a composite route. */
+interface BridgeRankedRow {
+    kind: 'direct' | 'composite';
+    bridge: string;
+    /** Output amount of the destination token, human-readable decimal string. */
+    amountOut: string;
+    amountOutUsd: number | null;
+    /** Net USD after gas — the ranking axis. `null` = unpriced row. */
+    netUsd: number | null;
+    etaSeconds: number | null;
+    note?: string | null;
+    rank?: number | null;
+    /** Composite only: description of the WOWMAX Stellar leg. */
+    via?: unknown;
+    /** Route liquidity depth in USD when the bridge exposes it. */
+    maxAmountInUsd?: number | null;
+    /** Forward-compatible passthrough for fields not yet typed. */
+    [k: string]: unknown;
+}
+interface BridgeNoQuote {
+    bridge: string;
+    ok: false;
+    /** Why no route/quote (no liquidity, unsupported pair, provider error text). */
+    reason: string;
+    [k: string]: unknown;
+}
+interface BridgeQuoteResponse {
+    request: BridgeQuoteRequest;
+    /** Direct + composite rows merged on one net-USD axis, best first. */
+    merged: BridgeRankedRow[];
+    winner: BridgeRankedRow | null;
+    direct: {
+        ranked: unknown[];
+        noQuotes: BridgeNoQuote[];
+        winner: unknown;
+        [k: string]: unknown;
+    };
+    composites: unknown[];
+    [k: string]: unknown;
+}
+type BridgeTransferState = 'pending' | 'success' | 'failed' | 'refunded';
+interface BridgeStatusParams {
+    /** Bridge id (`near-intents`, `allbridge`, `axelar`, `squid`). Server defaults to `near-intents`. */
+    bridge?: string;
+    /** Tracking id: deposit address, source tx hash, or GMP id — as returned by execute. */
+    id: string;
+    srcTxHash?: string;
+    /** Chain symbol some status APIs require (e.g. Allbridge). */
+    chainSymbolForStatus?: string;
+}
+interface BridgeTransferStatus {
+    bridge: string;
+    id: string;
+    state: BridgeTransferState;
+    detail?: string;
+    destTxHash?: string;
+    refundTxHash?: string;
+    elapsedSeconds?: number | null;
+    raw?: unknown;
+    [k: string]: unknown;
+}
 /** Error thrown for any non-2xx gateway response. Carries status + body. */
 declare class WowmaxApiError extends Error {
     readonly status: number;
@@ -153,7 +250,42 @@ declare class WowmaxClient {
     buildSwap(chainId: number, params: SwapParams): Promise<SwapTransaction>;
     /** Token USD prices on a chain. */
     getPrices(chainId: number): Promise<Record<string, unknown>>;
+    /** Bridge aggregator: operator chain keys each bridge is wired for. */
+    bridgeChains(): Promise<Record<string, unknown>>;
+    /** Bridge aggregator: token lists per bridge on one chain. */
+    bridgeTokens(chain: BridgeChainKey): Promise<Record<string, unknown>>;
+    /** Bridge aggregator: available routes for a chain pair (no live amounts). */
+    bridgeRoutes(fromChain: BridgeChainKey, toChain: BridgeChainKey): Promise<Record<string, unknown>>;
+    /**
+     * Ranked cross-chain quotes: every wired bridge quoted in parallel plus
+     * composite (bridge + WOWMAX Stellar leg) routes, merged on one net-USD
+     * axis. Quote-only — nothing is executed.
+     *
+     * The fan-out waits for the slowest provider, so this call uses its own
+     * 60 s default timeout (override via `opts.timeoutMs`).
+     */
+    bridgeQuote(req: BridgeQuoteRequest, opts?: {
+        timeoutMs?: number;
+    }): Promise<BridgeQuoteResponse>;
+    /**
+     * 1Click-compatible quote: the same ranking, returned in the QuoteResponse
+     * shape the swap UI consumes. See {@link BridgeQuoteCompatOptions}.
+     */
+    bridgeQuoteCompat(req: BridgeQuoteRequest, options?: BridgeQuoteCompatOptions & {
+        timeoutMs?: number;
+    }): Promise<Record<string, unknown>>;
+    /**
+     * Start a transfer: returns the UNSIGNED execution payload (raw txs, XDR, or
+     * deposit instructions) for the chosen route. Non-custodial — the caller
+     * signs with their own wallet and broadcasts.
+     */
+    bridgeExecute(body: Record<string, unknown>, opts?: {
+        timeoutMs?: number;
+    }): Promise<Record<string, unknown>>;
+    /** Transfer status by tracking id (deposit address / source tx hash / GMP id). */
+    bridgeStatus(params: BridgeStatusParams): Promise<BridgeTransferStatus>;
     private get;
+    private post;
 }
 /**
  * Convert a base-unit amount (e.g. `Quote.amountOut`, in stroops/wei) to a
@@ -166,4 +298,4 @@ declare function fromBaseUnits(value: string | bigint, decimals: number): string
 /** Convenience factory. */
 declare function createClient(options?: WowmaxClientOptions): WowmaxClient;
 
-export { type Chain, DEFAULT_BASE_URL, type Quote, type QuoteParams, STELLAR_CHAIN_ID, type SwapParams, type SwapTransaction, type Token, type TokenId, type TokenRef, WowmaxApiError, WowmaxClient, type WowmaxClientOptions, createClient, WowmaxClient as default, fromBaseUnits };
+export { BRIDGE_API_PREFIX, type BridgeChainKey, type BridgeNoQuote, type BridgeQuoteCompatOptions, type BridgeQuoteRequest, type BridgeQuoteResponse, type BridgeRankedRow, type BridgeStatusParams, type BridgeTransferState, type BridgeTransferStatus, type Chain, DEFAULT_BASE_URL, type Quote, type QuoteParams, STELLAR_CHAIN_ID, type SwapParams, type SwapTransaction, type Token, type TokenId, type TokenRef, WowmaxApiError, WowmaxClient, type WowmaxClientOptions, createClient, WowmaxClient as default, fromBaseUnits };
