@@ -11,6 +11,13 @@
  * Allbridge, Axelar, Squid) with composite (bridge + WOWMAX Stellar leg)
  * routes, availability discovery, transfer execution payloads and status.
  *
+ * Since 0.3.0: confidential (private) cross-chain swaps through Aurora
+ * Intents' private shard — `confidential: true` on the bridge API, the
+ * Intents API (`/crosschain/v0/{tokens,quote,status}`) with a
+ * `confidentiality` mode, and recipient AML screening. The SDK fails closed:
+ * a response that does not confirm confidentiality throws
+ * {@link WowmaxConfidentialityError} instead of returning a public route.
+ *
  * Non-custodial by construction: `buildSwap` returns an UNSIGNED transaction
  * (EVM calldata, or a Stellar XDR). The SDK never holds keys, never signs and
  * never submits. The caller signs with their own wallet and broadcasts.
@@ -147,6 +154,24 @@ interface BridgeQuoteRequest {
     recipient: string;
     /** Slippage tolerance in basis points (e.g. `50` = 0.5%). Server default when omitted. */
     slippageBps?: number;
+    /**
+     * Confidential (private) swap through Aurora Intents' private shard (0.3.0).
+     * Served by `near-intents` only — composites are off and pinning another
+     * bridge is refused. The SDK refuses `sender === recipient` (that would
+     * publish the very link the swap hides) and verifies the server echo; an
+     * unconfirmed response throws {@link WowmaxConfidentialityError}.
+     */
+    confidential?: boolean;
+}
+/** Options for calls that may carry a confidential request. */
+interface ConfidentialCallOptions {
+    /** Per-call timeout override, ms. */
+    timeoutMs?: number;
+    /**
+     * Allow `recipient` to equal the origin wallet on a confidential request.
+     * Off by default: it defeats the purpose of hiding the origin.
+     */
+    allowSameAddress?: boolean;
 }
 interface BridgeQuoteCompatOptions {
     /** Near-only instant first pass (skips composites). */
@@ -210,6 +235,11 @@ interface BridgeStatusParams {
     srcTxHash?: string;
     /** Chain symbol some status APIs require (e.g. Allbridge). */
     chainSymbolForStatus?: string;
+    /**
+     * Deposit memo (Near Intents, Stellar origin). Stellar deposits share one
+     * address and are keyed by memo — pass the `depositMemo` you deposited with.
+     */
+    memo?: string;
 }
 interface BridgeTransferStatus {
     bridge: string;
@@ -221,6 +251,140 @@ interface BridgeTransferStatus {
     elapsedSeconds?: number | null;
     raw?: unknown;
     [k: string]: unknown;
+}
+/** Body of {@link WowmaxClient.bridgeExecute}. */
+interface BridgeExecuteRequest extends Partial<BridgeQuoteRequest> {
+    /** Route to execute: `near-intents` (default), `allbridge`, `squid`, ... */
+    bridge?: string;
+    [k: string]: unknown;
+}
+/**
+ * Confidentiality mode of an Intents swap. `public` = an ordinary swap.
+ * `basic` and `advanced` route through Aurora's private shard, hiding the
+ * origin wallet and the routing trail; Aurora recommends `basic` today (the
+ * two behave identically, `advanced` is where future features will land).
+ */
+type Confidentiality = 'public' | 'basic' | 'advanced';
+/** The private modes of {@link Confidentiality}. */
+declare const CONFIDENTIAL_MODES: readonly Confidentiality[];
+/** A token on the Intents API (1Click-compatible). */
+interface IntentsToken {
+    /** Intents asset id, e.g. `nep141:eth-0xdac17f958d2ee523a2206206994597c13d831ec7.omft.near`. */
+    assetId: string;
+    decimals: number;
+    /** Chain id on the Intents side, e.g. `eth`, `bsc`, `stellar`. */
+    blockchain: string;
+    symbol: string;
+    price?: number | string;
+    contractAddress?: string;
+    [k: string]: unknown;
+}
+interface IntentsQuoteRequest {
+    /** Origin asset id (see {@link IntentsToken.assetId}). */
+    originAsset: string;
+    /** Destination asset id. */
+    destinationAsset: string;
+    /**
+     * Amount in the origin asset's BASE units (integer string) — unlike the
+     * bridge API, which takes human-readable amounts. See {@link toBaseUnits}.
+     */
+    amount: string;
+    /** Recipient on the destination chain. */
+    recipient: string;
+    /** Origin wallet that receives a refund if the swap fails. */
+    refundTo: string;
+    /** Default `public`. Use `basic` for a private swap. */
+    confidentiality?: Confidentiality;
+    /** `true` (default) = price only; `false` = commit and mint a deposit address. */
+    dry?: boolean;
+    /** Slippage in basis points. Default 100 (1%). */
+    slippageTolerance?: number;
+    /** ISO deadline. Default: now + 20 minutes. */
+    deadline?: string;
+    swapType?: 'EXACT_INPUT' | 'EXACT_OUTPUT' | 'FLEX_INPUT' | 'ANY_INPUT';
+    depositType?: 'ORIGIN_CHAIN' | 'INTENTS';
+    /** Stellar-origin swaps require `MEMO` (payment to the deposit address WITH memo). */
+    depositMode?: 'SIMPLE' | 'MEMO';
+    /**
+     * Default `ORIGIN_CHAIN`: a failed swap refunds to `refundTo` on the origin
+     * chain. `INTENTS` parks the refund in an Intents balance instead.
+     */
+    refundType?: 'ORIGIN_CHAIN' | 'INTENTS';
+    recipientType?: 'DESTINATION_CHAIN' | 'INTENTS';
+    referral?: string;
+    quoteWaitingTimeMs?: number;
+    [k: string]: unknown;
+}
+interface IntentsQuote {
+    amountIn: string;
+    amountInFormatted: string;
+    amountInUsd?: string;
+    minAmountIn?: string;
+    /** Output in destination BASE units. */
+    amountOut: string;
+    amountOutFormatted: string;
+    amountOutUsd?: string;
+    minAmountOut?: string;
+    deadline?: string;
+    /** Seconds. */
+    timeEstimate?: number;
+    /** Present on `dry: false`: send the origin asset here. */
+    depositAddress?: string;
+    /** Present when the origin chain uses MEMO deposits (Stellar): include it. */
+    depositMemo?: string;
+    [k: string]: unknown;
+}
+interface IntentsQuoteResponse {
+    quote: IntentsQuote;
+    /** Upstream echo of the request — `confidentiality` confirms the mode. */
+    quoteRequest: Record<string, unknown> & {
+        confidentiality?: Confidentiality;
+    };
+    timestamp?: string;
+    signature?: string;
+    correlationId?: string;
+    [k: string]: unknown;
+}
+interface IntentsStatusParams {
+    depositAddress: string;
+    /** Required for MEMO-mode (Stellar-origin) deposits. */
+    depositMemo?: string;
+}
+interface IntentsStatusResponse {
+    /** `PENDING_DEPOSIT` | `KNOWN_DEPOSIT_TX` | `PROCESSING` | `SUCCESS` | `INCOMPLETE_DEPOSIT` | `REFUNDED` | `FAILED` */
+    status: string;
+    updatedAt?: string;
+    swapDetails?: unknown;
+    quoteResponse?: unknown;
+    [k: string]: unknown;
+}
+/** Verdict of {@link WowmaxClient.screenAddress}. */
+type ScreeningVerdict = 'clean' | 'warn' | 'block' | 'unsupported';
+interface ScreeningResult {
+    /**
+     * `block` — sanctioned, frozen by the token issuer, or directly labelled
+     * high-risk: do not send. `warn` — lower-confidence label: ask the user.
+     * `clean` — nothing found. `unsupported` — address format not screened
+     * (e.g. Stellar today). NOTE: screening fails OPEN — if the screening
+     * provider is degraded the gateway answers `clean`.
+     */
+    verdict: ScreeningVerdict;
+    reason?: 'sanctioned' | 'frozen' | 'labelled' | string;
+    category?: string;
+    chain?: string;
+    chainsChecked: string[];
+    [k: string]: unknown;
+}
+/**
+ * Thrown when a confidential request cannot be honoured privately: the pair
+ * would reveal the origin (`same_address`), the call pins a public bridge
+ * (`bridge_conflict`), or the server response does not confirm the private
+ * mode (`not_confirmed`). The SDK never degrades a private request to public.
+ */
+declare class WowmaxConfidentialityError extends Error {
+    readonly reason: 'same_address' | 'bridge_conflict' | 'not_confirmed';
+    readonly response?: unknown;
+    constructor(reason: 'same_address' | 'bridge_conflict' | 'not_confirmed', message: string, response?: unknown);
 }
 /** Error thrown for any non-2xx gateway response. Carries status + body. */
 declare class WowmaxApiError extends Error {
@@ -264,26 +428,42 @@ declare class WowmaxClient {
      * The fan-out waits for the slowest provider, so this call uses its own
      * 60 s default timeout (override via `opts.timeoutMs`).
      */
-    bridgeQuote(req: BridgeQuoteRequest, opts?: {
-        timeoutMs?: number;
-    }): Promise<BridgeQuoteResponse>;
+    bridgeQuote(req: BridgeQuoteRequest, opts?: ConfidentialCallOptions): Promise<BridgeQuoteResponse>;
     /**
      * 1Click-compatible quote: the same ranking, returned in the QuoteResponse
      * shape the swap UI consumes. See {@link BridgeQuoteCompatOptions}.
      */
-    bridgeQuoteCompat(req: BridgeQuoteRequest, options?: BridgeQuoteCompatOptions & {
-        timeoutMs?: number;
-    }): Promise<Record<string, unknown>>;
+    bridgeQuoteCompat(req: BridgeQuoteRequest, options?: BridgeQuoteCompatOptions & ConfidentialCallOptions): Promise<Record<string, unknown>>;
     /**
      * Start a transfer: returns the UNSIGNED execution payload (raw txs, XDR, or
      * deposit instructions) for the chosen route. Non-custodial — the caller
      * signs with their own wallet and broadcasts.
      */
-    bridgeExecute(body: Record<string, unknown>, opts?: {
-        timeoutMs?: number;
-    }): Promise<Record<string, unknown>>;
+    bridgeExecute(body: BridgeExecuteRequest | Record<string, unknown>, opts?: ConfidentialCallOptions): Promise<Record<string, unknown>>;
     /** Transfer status by tracking id (deposit address / source tx hash / GMP id). */
     bridgeStatus(params: BridgeStatusParams): Promise<BridgeTransferStatus>;
+    /** Intents API: every asset the Intents network can swap (all corridors). */
+    intentsTokens(): Promise<IntentsToken[]>;
+    /**
+     * Intents API quote. Pass `confidentiality: 'basic'` for a private swap.
+     * `dry: true` (default) prices only; `dry: false` commits the intent and
+     * returns `quote.depositAddress` (+ `depositMemo` for Stellar origin) — the
+     * user then sends the origin asset there from their own wallet.
+     *
+     * Private requests are verified: the gateway checks Aurora's echo and the
+     * SDK re-checks `quoteRequest.confidentiality`; a mismatch throws
+     * {@link WowmaxConfidentialityError}. Amounts are BASE units here.
+     */
+    intentsQuote(req: IntentsQuoteRequest, opts?: ConfidentialCallOptions): Promise<IntentsQuoteResponse>;
+    /** Intents API: status of a committed swap by its deposit address (+ memo). */
+    intentsStatus(params: IntentsStatusParams): Promise<IntentsStatusResponse>;
+    /**
+     * AML-screen a recipient before a (confidential) swap: sanctions, issuer
+     * freezes, direct high-risk labels. Recommended before every private swap —
+     * a private route makes a bad recipient harder to trace afterwards. See
+     * {@link ScreeningResult} for the verdicts; screening fails open.
+     */
+    screenAddress(address: string): Promise<ScreeningResult>;
     private get;
     private post;
 }
@@ -295,7 +475,14 @@ declare class WowmaxClient {
  * `fromBaseUnits('189691892', 7)` -> `'18.9691892'`.
  */
 declare function fromBaseUnits(value: string | bigint, decimals: number): string;
+/**
+ * Convert a human-readable decimal amount to a base-unit integer string —
+ * the inverse of {@link fromBaseUnits}. Throws on malformed input and on more
+ * fractional digits than `decimals` (no silent rounding).
+ * `toBaseUnits('1.5', 6)` -> `'1500000'`.
+ */
+declare function toBaseUnits(value: string, decimals: number): string;
 /** Convenience factory. */
 declare function createClient(options?: WowmaxClientOptions): WowmaxClient;
 
-export { BRIDGE_API_PREFIX, type BridgeChainKey, type BridgeNoQuote, type BridgeQuoteCompatOptions, type BridgeQuoteRequest, type BridgeQuoteResponse, type BridgeRankedRow, type BridgeStatusParams, type BridgeTransferState, type BridgeTransferStatus, type Chain, DEFAULT_BASE_URL, type Quote, type QuoteParams, STELLAR_CHAIN_ID, type SwapParams, type SwapTransaction, type Token, type TokenId, type TokenRef, WowmaxApiError, WowmaxClient, type WowmaxClientOptions, createClient, WowmaxClient as default, fromBaseUnits };
+export { BRIDGE_API_PREFIX, type BridgeChainKey, type BridgeExecuteRequest, type BridgeNoQuote, type BridgeQuoteCompatOptions, type BridgeQuoteRequest, type BridgeQuoteResponse, type BridgeRankedRow, type BridgeStatusParams, type BridgeTransferState, type BridgeTransferStatus, CONFIDENTIAL_MODES, type Chain, type ConfidentialCallOptions, type Confidentiality, DEFAULT_BASE_URL, type IntentsQuote, type IntentsQuoteRequest, type IntentsQuoteResponse, type IntentsStatusParams, type IntentsStatusResponse, type IntentsToken, type Quote, type QuoteParams, STELLAR_CHAIN_ID, type ScreeningResult, type ScreeningVerdict, type SwapParams, type SwapTransaction, type Token, type TokenId, type TokenRef, WowmaxApiError, WowmaxClient, type WowmaxClientOptions, WowmaxConfidentialityError, createClient, WowmaxClient as default, fromBaseUnits, toBaseUnits };

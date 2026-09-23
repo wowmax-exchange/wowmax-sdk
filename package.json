@@ -1,7 +1,7 @@
 {
   "name": "@wowmax/sdk",
-  "version": "0.2.0",
-  "description": "TypeScript client for the WOWMAX Open Aggregation API — non-custodial DEX & bridge routing across 20+ chains, including Stellar.",
+  "version": "0.3.0",
+  "description": "TypeScript client for the WOWMAX Open Aggregation API — non-custodial DEX & bridge routing across 20+ chains, including Stellar, with confidential (private) cross-chain swaps.",
   "keywords": [
     "wowmax",
     "dex",
@@ -15,16 +15,21 @@
     "bridge",
     "cross-chain",
     "near-intents",
-    "axelar"
+    "axelar",
+    "confidential",
+    "private-swaps",
+    "aurora",
+    "intents",
+    "aml-screening"
   ],
   "license": "MIT",
   "homepage": "https://wowmax.exchange",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/wowswap-io/wowmax-sdk.git"
+    "url": "git+https://github.com/wowmax-exchange/wowmax-sdk.git"
   },
   "bugs": {
-    "url": "https://github.com/wowswap-io/wowmax-sdk/issues"
+    "url": "https://github.com/wowmax-exchange/wowmax-sdk/issues"
   },
   "type": "module",
   "main": "./dist/index.cjs",
@@ -49,7 +54,9 @@
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "npm run build"
+    "test": "node --test test/sdk.test.mjs",
+    "smoke:confidential": "node test/live-confidential.mjs",
+    "prepublishOnly": "npm run build && npm test"
   },
   "devDependencies": {
     "tsup": "^8.5.1",

@@ -238,6 +238,63 @@ header on every request.
 
 ---
 
+## Confidential (private) cross-chain swaps
+
+Since `@wowmax/sdk@0.3.0` the cross-chain API offers **confidential swaps**
+through Aurora Intents' private shard: the link between the origin wallet and
+the destination is not published on-chain. The flow is deposit-based and stays
+non-custodial — WOWMAX returns a deposit address, the user sends the funds
+from their own wallet.
+
+| Step | SDK | REST |
+| --- | --- | --- |
+| Screen the recipient | `screenAddress(addr)` | `POST /crosschain/v0/screen` `{ "address": "0x..." }` |
+| Price (dry) | `bridgeQuoteCompat({ ..., confidential: true })` or `intentsQuote({ ..., confidentiality: 'basic' })` | `POST /crosschain/v0/bridge/quote-compat` `"confidential": true` · `POST /crosschain/v0/quote` `"confidentiality": "basic"` |
+| Commit (deposit address) | same call with `dry: false` | same body with `"dry": false` |
+| Track | `bridgeStatus({ bridge: 'near-intents', id, memo })` / `intentsStatus({ depositAddress, depositMemo })` | `GET /crosschain/v0/bridge/status?bridge=near-intents&id=...&memo=...` · `GET /crosschain/v0/status?depositAddress=...&depositMemo=...` |
+
+Rules the API enforces (the SDK checks them too, before sending):
+
+- **Near Intents only.** A confidential request is never answered by Squid,
+  Allbridge, Axelar or a composite; pinning one of them is a `400`.
+- **`confidential` is a real boolean** on the bridge API — `"true"` (string) is
+  a `400`, not a silent public swap. `confidentiality` on the Intents API is
+  `public` | `basic` | `advanced`; anything else is a `400`.
+- **Echo = proof.** The mode is echoed back (`quoteRequest.confidential`,
+  `request.confidential`, execute `confidential`, Intents
+  `quoteRequest.confidentiality`). The gateway already verifies Aurora's echo
+  and answers `502` on a mismatch; REST clients should still check it.
+- **Refunds** of a failed confidential swap go back to the origin wallet
+  (`refundType: ORIGIN_CHAIN`).
+- **Stellar origin:** deposits share one address and are keyed by the memo —
+  send WITH `depositMemo`, and pass it to status.
+- Use a recipient **different from the origin wallet**; screening fails open
+  and does not yet cover Stellar addresses (`unsupported`).
+
+**Python (REST, Intents API):**
+
+```python
+import requests, datetime as dt
+
+BASE = "https://api-gateway.wowmax.exchange/crosschain/v0"
+aml = requests.post(f"{BASE}/screen", json={"address": RECIPIENT}, timeout=20).json()
+assert aml["verdict"] != "block", aml
+
+q = requests.post(f"{BASE}/quote", json={
+    "dry": True, "swapType": "EXACT_INPUT", "slippageTolerance": 100,
+    "originAsset": ORIGIN_ASSET_ID, "destinationAsset": DEST_ASSET_ID,
+    "amount": "1500000000",                       # BASE units of the origin asset
+    "depositType": "ORIGIN_CHAIN",
+    "refundType": "ORIGIN_CHAIN", "refundTo": ORIGIN_WALLET,
+    "recipientType": "DESTINATION_CHAIN", "recipient": RECIPIENT,
+    "deadline": (dt.datetime.utcnow() + dt.timedelta(minutes=20)).isoformat() + "Z",
+    "confidentiality": "basic",
+}, timeout=30).json()
+assert q["quoteRequest"]["confidentiality"] == "basic"   # never trust a missing echo
+```
+
+---
+
 ## Non-custodial guarantee
 
 `@wowmax/sdk` and the REST API are routing only. They return unsigned
@@ -249,7 +306,7 @@ and broadcast stay entirely with you and the end user.
 ## Links
 
 - npm: `@wowmax/sdk`
-- Repo: https://github.com/wowswap-io/wowmax-sdk
+- Repo: https://github.com/wowmax-exchange/wowmax-sdk
 - Gateway docs (Swagger): https://api-gateway.wowmax.exchange/docs
 - Site: https://wowmax.exchange
 

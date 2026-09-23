@@ -8,6 +8,10 @@ bridge routing across 20+ chains, including **Stellar** (synthetic chain id
 - **Cross-chain bridge aggregation** (0.2.0) — ranked quotes across Near
   Intents, Allbridge, Axelar and Squid plus composite (bridge + WOWMAX Stellar
   leg) routes, with execution payloads and transfer status
+- **Confidential (private) cross-chain swaps** (0.3.0) — Aurora Intents'
+  private shard hides the origin wallet and the routing trail; recipient AML
+  screening; the SDK **fails closed** and never downgrades a private request
+  to a public route
 - **Non-custodial** — `buildSwap` returns an **unsigned** transaction (EVM
   calldata or a Stellar XDR). The SDK never holds keys, signs, or submits.
 - **Zero dependencies** — uses the global `fetch` (Node.js ≥ 18 or any modern
@@ -154,6 +158,87 @@ timeout of their own (override with `{ timeoutMs }`).
 
 ---
 
+## Confidential (private) swaps (0.3.0)
+
+A confidential swap runs through **Aurora Intents' private shard**: the link
+between the origin wallet and the destination is not published on-chain.
+Two ways in — both return deposit instructions, never a signed transaction:
+
+**A. Bridge API** (`eth` / `bsc` / `stellar` chain keys, human-readable
+amounts) — add `confidential: true`. Served by `near-intents` only;
+composites are off.
+
+```ts
+import { WowmaxClient, WowmaxConfidentialityError } from '@wowmax/sdk';
+
+const wowmax = new WowmaxClient();
+
+// 1. Screen the recipient first (sanctions / issuer freezes / direct labels).
+const aml = await wowmax.screenAddress('0x...recipient');
+if (aml.verdict === 'block') throw new Error(`recipient refused: ${aml.reason}`);
+
+const req = {
+  fromChain: 'stellar', fromToken: 'USDC',
+  toChain: 'bsc', toToken: 'USDT',
+  amount: '250',                 // human-readable
+  sender: 'G...origin-wallet',
+  recipient: '0x...recipient',   // must differ from the origin wallet
+  confidential: true,
+};
+
+// 2. Price it (dry) ...
+const quote = await wowmax.bridgeQuoteCompat(req);
+// 3. ... then commit at Confirm: mints the private deposit address.
+const commit = await wowmax.bridgeQuoteCompat(req, { dry: false });
+const { depositAddress, depositMemo } = commit.quote as {
+  depositAddress: string; depositMemo?: string;
+};
+// 4. The user sends `amount` of the origin asset to depositAddress from their
+//    own wallet — WITH depositMemo on Stellar. Then poll:
+const st = await wowmax.bridgeStatus({ bridge: 'near-intents', id: depositAddress, memo: depositMemo });
+```
+
+**B. Intents API** (every Intents corridor, **base-unit** amounts, asset ids
+from `intentsTokens()`) — set `confidentiality: 'basic'`:
+
+```ts
+import { toBaseUnits } from '@wowmax/sdk';
+
+const tokens = await wowmax.intentsTokens();
+const usdtEth = tokens.find((t) => t.blockchain === 'eth' && t.symbol === 'USDT')!;
+const usdcSol = tokens.find((t) => t.blockchain === 'sol' && t.symbol === 'USDC')!;
+
+const q = await wowmax.intentsQuote({
+  originAsset: usdtEth.assetId,
+  destinationAsset: usdcSol.assetId,
+  amount: toBaseUnits('1000', usdtEth.decimals), // BASE units here
+  refundTo: '0x...origin-wallet',
+  recipient: '...solana-recipient',
+  confidentiality: 'basic',
+  dry: false,                                     // commit -> depositAddress
+});
+// send to q.quote.depositAddress, then:
+await wowmax.intentsStatus({ depositAddress: q.quote.depositAddress! });
+```
+
+**Fails closed.** The SDK throws `WowmaxConfidentialityError` (never returns
+a public route) when:
+
+| `reason` | when |
+| --- | --- |
+| `same_address` | recipient equals the origin wallet (EVM compared case-insensitively) — that would publish the very link the swap hides. Override with `{ allowSameAddress: true }`. |
+| `bridge_conflict` | the call pins a public bridge (`onlyBridge` / `bridge` other than `near-intents`). |
+| `not_confirmed` | the response does not confirm the private mode — the echo is missing or a public route slipped into the result. |
+
+Good to know: `basic` and `advanced` currently behave identically (Aurora
+recommends `basic`). A failed confidential swap refunds to the origin wallet
+(`refundType: 'ORIGIN_CHAIN'`, the default). Stellar-origin deposits need the
+memo (`depositMode: 'MEMO'` on the Intents API; the bridge API sets it for
+you). Screening fails **open** — a degraded screening provider answers
+`clean` — and non-EVM addresses (e.g. Stellar) come back `unsupported`.
+
+---
+
 ## API
 
 ```ts
@@ -179,18 +264,25 @@ new WowmaxClient(options?: {
 | `bridgeQuote(req, opts?)` | ranked multi-bridge + composite quotes |
 | `bridgeQuoteCompat(req, opts?)` | 1Click-compatible winner shape |
 | `bridgeExecute(body, opts?)` | **unsigned** transfer payload / deposit instructions |
-| `bridgeStatus(params)` | transfer status by tracking id |
+| `bridgeStatus(params)` | transfer status by tracking id (`memo` for Stellar deposits) |
+| `intentsTokens()` | every Intents asset (`assetId`, `blockchain`, `decimals`) |
+| `intentsQuote(req, opts?)` | Intents quote; `confidentiality: 'basic'` for private; `dry: false` mints the deposit |
+| `intentsStatus({ depositAddress, depositMemo? })` | Intents swap status |
+| `screenAddress(address)` | recipient AML verdict: `clean` / `warn` / `block` / `unsupported` |
 | `fromBaseUnits(value, decimals)` | base-unit string → human-readable decimal string |
+| `toBaseUnits(value, decimals)` | human-readable decimal → base-unit string (throws instead of rounding) |
 
 `params`: `{ from, to, amount, account?, network?, slippage? }`. `account` is
 required for `buildSwap`. Non-2xx responses throw `WowmaxApiError` carrying
-`{ status, url, body }`.
+`{ status, url, body }`. Confidential requests that cannot be honoured
+privately throw `WowmaxConfidentialityError` carrying `{ reason, response }`.
 
 ### Constants
 
 - `STELLAR_CHAIN_ID` = `100000148`
 - `DEFAULT_BASE_URL` = `https://api-gateway.wowmax.exchange`
 - `BRIDGE_API_PREFIX` = `/crosschain/v0`
+- `CONFIDENTIAL_MODES` = `['basic', 'advanced']`
 
 ---
 
